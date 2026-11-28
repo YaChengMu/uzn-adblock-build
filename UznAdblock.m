@@ -30,6 +30,28 @@
 #include <unistd.h>
 #include "fishhook.h"
 
+#pragma mark - diagnostics
+
+// Write a file into the app Documents so we can verify the dylib actually
+// loaded and which hooks fired, without needing a Mac console.
+static void UATrace(NSString *message) {
+    static NSString *path = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        path = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/uzn-adblock-trace.txt"];
+    });
+    NSString *line = [NSString stringWithFormat:@"%@ %@\n", [NSDate date], message];
+    NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (handle) {
+        [handle seekToEndOfFile];
+        [handle writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+        [handle closeFile];
+    } else {
+        [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+    NSLog(@"[UznAdblock] %@", message);
+}
+
 #pragma mark - mpv ABI
 
 typedef int (*UACommandFn)(void *ctx, const char **args);
@@ -37,6 +59,7 @@ typedef int (*UACommandAsyncFn)(void *ctx, uint64_t userdata, const char **args)
 typedef int (*UACommandStringFn)(void *ctx, const char *command);
 typedef int (*UASetPropertyStringFn)(void *ctx, const char *name, const char *value);
 typedef int (*UASetOptionStringFn)(void *ctx, const char *name, const char *value);
+typedef int (*UASetOptionFn)(void *ctx, const char *name, int format, void *data);
 typedef char *(*UAGetPropertyStringFn)(void *ctx, const char *name);
 typedef void (*UAFreeFn)(void *ptr);
 
@@ -45,6 +68,7 @@ static UACommandAsyncFn orig_mpv_command_async = NULL;
 static UACommandStringFn orig_mpv_command_string = NULL;
 static UASetPropertyStringFn orig_mpv_set_property_string = NULL;
 static UASetOptionStringFn orig_mpv_set_option_string = NULL;
+static UASetOptionFn orig_mpv_set_option = NULL;
 static UAGetPropertyStringFn orig_mpv_get_property_string = NULL;
 static UAFreeFn orig_mpv_free = NULL;
 
@@ -530,7 +554,7 @@ static void *UAAcceptLoop(void *context) {
 static NSString *UARewriteIfNeeded(NSString *url, void *handle) {
     if (!UAIsManifestURL(url)) return url;
     NSString *result = [[UAProxy shared] rewriteURL:url headers:UAHeadersForHandle(handle)];
-    NSLog(@"[UznAdblock] rewrite %@ -> %@", url, result);
+    UATrace([NSString stringWithFormat:@"rewrite %@ -> %@", url, result]);
     return result;
 }
 
@@ -609,6 +633,22 @@ static int my_mpv_set_option_string(void *ctx, const char *name, const char *val
     return orig_mpv_set_option_string(ctx, name, value);
 }
 
+// mpv_set_option with MPV_FORMAT_STRING (1) also carries a char* string.
+static int my_mpv_set_option(void *ctx, const char *name, int format, void *data) {
+    if (UAIsPathProperty(name) && format == 1 && data) {
+        const char *value = *(const char **)data;
+        if (value) {
+            NSString *url = [NSString stringWithUTF8String:value] ?: @"";
+            NSString *rewritten = UARewriteIfNeeded(url, ctx);
+            if (![rewritten isEqualToString:url]) {
+                const char *newValue = rewritten.UTF8String;
+                return orig_mpv_set_option(ctx, name, format, (void *)&newValue);
+            }
+        }
+    }
+    return orig_mpv_set_option(ctx, name, format, data);
+}
+
 #pragma mark - WebKit content blocker
 
 static NSArray<NSString *> *UAAdHosts(void) {
@@ -683,23 +723,31 @@ static void UASwizzleWKWebView(void) {
 
 __attribute__((constructor)) static void UAInitialize(void) {
     @autoreleasepool {
-        NSLog(@"[UznAdblock] initializing for UZN 1.9.0");
+        UATrace(@"initializing for UZN 1.9.0");
         signal(SIGPIPE, SIG_IGN);
 
         orig_mpv_get_property_string = (UAGetPropertyStringFn)UAFindMPVSymbol("mpv_get_property_string");
         orig_mpv_free = (UAFreeFn)UAFindMPVSymbol("mpv_free");
-        NSLog(@"[UznAdblock] mpv get_property=%@ free=%@",
-              orig_mpv_get_property_string ? @"yes" : @"no", orig_mpv_free ? @"yes" : @"no");
+        UATrace([NSString stringWithFormat:@"mpv get_property=%@ free=%@",
+                 orig_mpv_get_property_string ? @"yes" : @"no", orig_mpv_free ? @"yes" : @"no"]);
 
         struct rebinding rebindings[] = {
             { "mpv_command", (void *)my_mpv_command, (void **)&orig_mpv_command },
             { "mpv_command_async", (void *)my_mpv_command_async, (void **)&orig_mpv_command_async },
             { "mpv_command_string", (void *)my_mpv_command_string, (void **)&orig_mpv_command_string },
             { "mpv_set_property_string", (void *)my_mpv_set_property_string, (void **)&orig_mpv_set_property_string },
-            { "mpv_set_option_string", (void *)my_mpv_set_option_string, (void **)&orig_mpv_set_option_string }
+            { "mpv_set_option_string", (void *)my_mpv_set_option_string, (void **)&orig_mpv_set_option_string },
+            { "mpv_set_option", (void *)my_mpv_set_option, (void **)&orig_mpv_set_option }
         };
         int rebound = rebind_symbols(rebindings, sizeof(rebindings) / sizeof(rebindings[0]));
-        NSLog(@"[UznAdblock] rebind_symbols=%d", rebound);
+        UATrace([NSString stringWithFormat:@"rebind_symbols=%d cmd=%@ cmd_async=%@ cmd_string=%@ set_prop=%@ set_optstr=%@ set_opt=%@",
+                 rebound,
+                 orig_mpv_command ? @"yes" : @"no",
+                 orig_mpv_command_async ? @"yes" : @"no",
+                 orig_mpv_command_string ? @"yes" : @"no",
+                 orig_mpv_set_property_string ? @"yes" : @"no",
+                 orig_mpv_set_option_string ? @"yes" : @"no",
+                 orig_mpv_set_option ? @"yes" : @"no"]);
 
         UASwizzleWKWebView();
         (void)[UAProxy shared];
