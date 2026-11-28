@@ -34,13 +34,17 @@
 
 typedef int (*UACommandFn)(void *ctx, const char **args);
 typedef int (*UACommandAsyncFn)(void *ctx, uint64_t userdata, const char **args);
+typedef int (*UACommandStringFn)(void *ctx, const char *command);
 typedef int (*UASetPropertyStringFn)(void *ctx, const char *name, const char *value);
+typedef int (*UASetOptionStringFn)(void *ctx, const char *name, const char *value);
 typedef char *(*UAGetPropertyStringFn)(void *ctx, const char *name);
 typedef void (*UAFreeFn)(void *ptr);
 
 static UACommandFn orig_mpv_command = NULL;
 static UACommandAsyncFn orig_mpv_command_async = NULL;
+static UACommandStringFn orig_mpv_command_string = NULL;
 static UASetPropertyStringFn orig_mpv_set_property_string = NULL;
+static UASetOptionStringFn orig_mpv_set_option_string = NULL;
 static UAGetPropertyStringFn orig_mpv_get_property_string = NULL;
 static UAFreeFn orig_mpv_free = NULL;
 
@@ -525,7 +529,9 @@ static void *UAAcceptLoop(void *context) {
 
 static NSString *UARewriteIfNeeded(NSString *url, void *handle) {
     if (!UAIsManifestURL(url)) return url;
-    return [[UAProxy shared] rewriteURL:url headers:UAHeadersForHandle(handle)];
+    NSString *result = [[UAProxy shared] rewriteURL:url headers:UAHeadersForHandle(handle)];
+    NSLog(@"[UznAdblock] rewrite %@ -> %@", url, result);
+    return result;
 }
 
 static int my_mpv_command(void *ctx, const char **args) {
@@ -554,20 +560,53 @@ static int my_mpv_command_async(void *ctx, uint64_t userdata, const char **args)
     return orig_mpv_command_async(ctx, userdata, args);
 }
 
-static int my_mpv_set_property_string(void *ctx, const char *name, const char *value) {
-    if (name && value) {
-        BOOL isPath = strcmp(name, "path") == 0 ||
-                      strcmp(name, "stream-open-filename") == 0 ||
-                      strcmp(name, "file") == 0;
-        if (isPath) {
-            NSString *url = [NSString stringWithUTF8String:value] ?: @"";
+// mpv_command_string takes one command line, e.g. `loadfile <url> replace`.
+// UZN's Swift layer uses this instead of mpv_command in some code paths.
+static int my_mpv_command_string(void *ctx, const char *command) {
+    if (command && strncmp(command, "loadfile ", 9) == 0) {
+        const char *cursor = command + 9;
+        while (*cursor == ' ' || *cursor == '\t') cursor++;
+        const char *end = cursor;
+        while (*end && *end != ' ' && *end != '\t') end++;
+        if (end > cursor) {
+            NSString *url = [[NSString alloc] initWithBytes:cursor length:(NSUInteger)(end - cursor) encoding:NSUTF8StringEncoding] ?: @"";
             NSString *rewritten = UARewriteIfNeeded(url, ctx);
             if (![rewritten isEqualToString:url]) {
-                return orig_mpv_set_property_string(ctx, name, rewritten.UTF8String);
+                NSString *line = [NSString stringWithFormat:@"loadfile %@%s", rewritten.UTF8String, end];
+                return orig_mpv_command_string(ctx, line.UTF8String);
             }
         }
     }
+    return orig_mpv_command_string(ctx, command);
+}
+
+static BOOL UAIsPathProperty(const char *name) {
+    return name && (strcmp(name, "path") == 0 ||
+                    strcmp(name, "stream-open-filename") == 0 ||
+                    strcmp(name, "file") == 0);
+}
+
+static int my_mpv_set_property_string(void *ctx, const char *name, const char *value) {
+    if (UAIsPathProperty(name) && value) {
+        NSString *url = [NSString stringWithUTF8String:value] ?: @"";
+        NSString *rewritten = UARewriteIfNeeded(url, ctx);
+        if (![rewritten isEqualToString:url]) {
+            return orig_mpv_set_property_string(ctx, name, rewritten.UTF8String);
+        }
+    }
     return orig_mpv_set_property_string(ctx, name, value);
+}
+
+// mpv_set_option_string is the other way UZN's Swift layer feeds a URL to mpv.
+static int my_mpv_set_option_string(void *ctx, const char *name, const char *value) {
+    if (UAIsPathProperty(name) && value) {
+        NSString *url = [NSString stringWithUTF8String:value] ?: @"";
+        NSString *rewritten = UARewriteIfNeeded(url, ctx);
+        if (![rewritten isEqualToString:url]) {
+            return orig_mpv_set_option_string(ctx, name, rewritten.UTF8String);
+        }
+    }
+    return orig_mpv_set_option_string(ctx, name, value);
 }
 
 #pragma mark - WebKit content blocker
@@ -655,7 +694,9 @@ __attribute__((constructor)) static void UAInitialize(void) {
         struct rebinding rebindings[] = {
             { "mpv_command", (void *)my_mpv_command, (void **)&orig_mpv_command },
             { "mpv_command_async", (void *)my_mpv_command_async, (void **)&orig_mpv_command_async },
-            { "mpv_set_property_string", (void *)my_mpv_set_property_string, (void **)&orig_mpv_set_property_string }
+            { "mpv_command_string", (void *)my_mpv_command_string, (void **)&orig_mpv_command_string },
+            { "mpv_set_property_string", (void *)my_mpv_set_property_string, (void **)&orig_mpv_set_property_string },
+            { "mpv_set_option_string", (void *)my_mpv_set_option_string, (void **)&orig_mpv_set_option_string }
         };
         int rebound = rebind_symbols(rebindings, sizeof(rebindings) / sizeof(rebindings[0]));
         NSLog(@"[UznAdblock] rebind_symbols=%d", rebound);
