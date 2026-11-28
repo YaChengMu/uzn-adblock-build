@@ -7,7 +7,10 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14
+    # macos-13 是 Intel runner，兼容性最好；macos-14 在某些账号/区域会报
+    # "configuration 'macos-14-arm64-us-default' is not supported"。
+    # Intel 主机同样能用 -arch arm64 交叉编译出 arm64 iOS dylib。
+    runs-on: macos-13
     steps:
       - name: Checkout
         uses: actions/checkout@v4
