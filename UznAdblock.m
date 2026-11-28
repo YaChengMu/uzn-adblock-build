@@ -320,7 +320,9 @@ static NSString *UACleanManifest(NSString *manifest) {
 @interface UAProxy : NSObject
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *tokens;
 @property (nonatomic, assign) int listenFD;
+- (NSString *)newTokenForURL:(NSString *)url headers:(NSDictionary *)headers;
 - (NSString *)rewriteURL:(NSString *)url headers:(NSDictionary *)headers;
+- (NSString *)rewriteManifest:(NSString *)manifest base:(NSString *)base token:(NSString *)token headers:(NSDictionary *)headers;
 @end
 
 static NSString *UAQueryValue(NSString *query, NSString *key) {
@@ -361,36 +363,15 @@ static NSString *UAEncodeURL(NSString *url) {
     return [url stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet alphanumericCharacterSet]] ?: url;
 }
 
-static NSString *UARewriteManifest(NSString *manifest, NSString *base, NSString *token, int port) {
-    NSMutableArray *out = [NSMutableArray array];
-    for (NSString *raw in UALines(manifest)) {
-        NSString *line = raw;
-        if (UAIsSegmentLine(line)) {
-            NSString *absolute = [[NSURL URLWithString:line relativeToURL:[NSURL URLWithString:base]] absoluteString];
-            if (absolute.length) {
-                line = [NSString stringWithFormat:@"http://127.0.0.1:%d/seg?t=%@&u=%@", port, token, UAEncodeURL(absolute)];
-            }
-        } else {
-            NSRange marker = [line rangeOfString:@"URI=\""];
-            if (marker.location != NSNotFound) {
-                NSUInteger from = NSMaxRange(marker);
-                NSRange end = [line rangeOfString:@"\"" options:0 range:NSMakeRange(from, line.length - from)];
-                if (end.location != NSNotFound) {
-                    NSString *value = [line substringWithRange:NSMakeRange(from, end.location - from)];
-                    NSString *absolute = [[NSURL URLWithString:value relativeToURL:[NSURL URLWithString:base]] absoluteString];
-                    if (absolute.length) {
-                        NSString *route = UAIsManifestURL(absolute) ? @"m3u8" : @"key";
-                        NSString *replacement = [NSString stringWithFormat:@"URI=\"http://127.0.0.1:%d/%@?t=%@&u=%@\"",
-                                                 port, route, token, UAEncodeURL(absolute)];
-                        line = [line stringByReplacingCharactersInRange:NSMakeRange(marker.location, NSMaxRange(end) - marker.location)
-                                                            withString:replacement];
-                    }
-                }
-            }
-        }
-        [out addObject:line];
+// Resolves a playlist URI. Child manifests MUST go through /m3u8 with a fresh
+// token so they get cleaned too; plain segments go through /seg. The original
+// code routed every URI to /seg, which left root-relative .ts paths untouched.
+static NSString *UAProxyRoute(NSString *absolute, NSString *token, NSDictionary *headers, int port) {
+    if (UAIsManifestURL(absolute)) {
+        NSString *childToken = [[UAProxy shared] newTokenForURL:absolute headers:headers];
+        return [NSString stringWithFormat:@"http://127.0.0.1:%d/m3u8?t=%@", port, childToken];
     }
-    return [out componentsJoinedByString:@"\n"];
+    return [NSString stringWithFormat:@"http://127.0.0.1:%d/seg?t=%@&u=%@", port, token, UAEncodeURL(absolute)];
 }
 
 static void *UAAcceptLoop(void *context);
@@ -441,17 +422,59 @@ static void *UAAcceptLoop(void *context);
     return 0;
 }
 
-- (NSString *)rewriteURL:(NSString *)url headers:(NSDictionary *)headers {
-    if (!UAIsManifestURL(url)) return url;
-    NSString *lower = [url lowercaseString];
-    if ([lower hasPrefix:@"http://127.0.0.1"] || [lower hasPrefix:@"http://localhost"]) return url;
+- (NSString *)newTokenForURL:(NSString *)url headers:(NSDictionary *)headers {
     NSString *token = [[NSUUID UUID] UUIDString];
     @synchronized (_tokens) {
         _tokens[token] = @{@"url": url,
                            @"headers": headers ?: @{},
                            @"time": @(NSDate.date.timeIntervalSince1970)};
     }
+    return token;
+}
+
+- (NSString *)rewriteURL:(NSString *)url headers:(NSDictionary *)headers {
+    if (!UAIsManifestURL(url)) return url;
+    NSString *lower = [url lowercaseString];
+    if ([lower hasPrefix:@"http://127.0.0.1"] || [lower hasPrefix:@"http://localhost"]) return url;
+    NSString *token = [self newTokenForURL:url headers:headers];
     return [NSString stringWithFormat:@"http://127.0.0.1:%d/m3u8?t=%@", [self port], token];
+}
+
+- (NSString *)rewriteManifest:(NSString *)manifest base:(NSString *)base token:(NSString *)token headers:(NSDictionary *)headers {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSString *raw in UALines(manifest)) {
+        NSString *line = raw;
+        if (UAIsSegmentLine(line)) {
+            NSString *absolute = [[NSURL URLWithString:line relativeToURL:[NSURL URLWithString:base]] absoluteString];
+            if (absolute.length) {
+                line = UAProxyRoute(absolute, token, headers, [self port]);
+            }
+        } else {
+            NSRange marker = [line rangeOfString:@"URI=\""];
+            if (marker.location != NSNotFound) {
+                NSUInteger from = NSMaxRange(marker);
+                NSRange end = [line rangeOfString:@"\"" options:0 range:NSMakeRange(from, line.length - from)];
+                if (end.location != NSNotFound) {
+                    NSString *value = [line substringWithRange:NSMakeRange(from, end.location - from)];
+                    NSString *absolute = [[NSURL URLWithString:value relativeToURL:[NSURL URLWithString:base]] absoluteString];
+                    if (absolute.length) {
+                        NSString *replacement;
+                        if (UAIsManifestURL(absolute)) {
+                            NSString *childToken = [self newTokenForURL:absolute headers:headers];
+                            replacement = [NSString stringWithFormat:@"URI=\"http://127.0.0.1:%d/m3u8?t=%@\"", [self port], childToken];
+                        } else {
+                            replacement = [NSString stringWithFormat:@"URI=\"http://127.0.0.1:%d/key?t=%@&u=%@\"",
+                                           [self port], token, UAEncodeURL(absolute)];
+                        }
+                        line = [line stringByReplacingCharactersInRange:NSMakeRange(marker.location, NSMaxRange(end) - marker.location)
+                                                            withString:replacement];
+                    }
+                }
+            }
+        }
+        [out addObject:line];
+    }
+    return [out componentsJoinedByString:@"\n"];
 }
 
 - (NSDictionary *)tokenInfo:(NSString *)token {
@@ -519,8 +542,13 @@ static void *UAAcceptLoop(void *context);
     if ([route isEqualToString:@"/m3u8"]) {
         NSString *manifest = [[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding] ?: @"";
         NSString *base = response.URL.absoluteString ?: target;
+        NSString *before = manifest;
         manifest = UACleanManifest(manifest);
-        manifest = UARewriteManifest(manifest, base, token, [self port]);
+        manifest = [self rewriteManifest:manifest base:base token:token headers:headers];
+        UATrace([NSString stringWithFormat:@"manifest %@ bytes=%lu->%lu endlist=%@ rewritten=%@",
+                 target, (unsigned long)before.length, (unsigned long)manifest.length,
+                 [before containsString:@"#EXT-X-ENDLIST"] ? @"yes" : @"no",
+                 [before isEqualToString:manifest] ? @"no" : @"yes"]);
         body = [manifest dataUsingEncoding:NSUTF8StringEncoding];
     }
     NSString *type = ([route isEqualToString:@"/m3u8"]) ? @"application/vnd.apple.mpegurl" : (response.MIMEType ?: @"application/octet-stream");
