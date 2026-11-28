@@ -320,6 +320,7 @@ static NSString *UACleanManifest(NSString *manifest) {
 @interface UAProxy : NSObject
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *tokens;
 @property (nonatomic, assign) int listenFD;
++ (instancetype)shared;
 - (NSString *)newTokenForURL:(NSString *)url headers:(NSDictionary *)headers;
 - (NSString *)rewriteURL:(NSString *)url headers:(NSDictionary *)headers;
 - (NSString *)rewriteManifest:(NSString *)manifest base:(NSString *)base token:(NSString *)token headers:(NSDictionary *)headers;
@@ -624,7 +625,7 @@ static int my_mpv_command_string(void *ctx, const char *command) {
             NSString *url = [[NSString alloc] initWithBytes:cursor length:(NSUInteger)(end - cursor) encoding:NSUTF8StringEncoding] ?: @"";
             NSString *rewritten = UARewriteIfNeeded(url, ctx);
             if (![rewritten isEqualToString:url]) {
-                NSString *line = [NSString stringWithFormat:@"loadfile %@%s", rewritten.UTF8String, end];
+                NSString *line = [NSString stringWithFormat:@"loadfile %s%s", rewritten.UTF8String, end];
                 return orig_mpv_command_string(ctx, line.UTF8String);
             }
         }
