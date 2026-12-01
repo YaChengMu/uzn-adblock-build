@@ -1,6 +1,6 @@
 //
 //  UznAdblock.m
-//  UZN 1.9.0 iOS HLS adblock dylib (for Sideloadly dylib injection).
+//  UZN 1.9.0+ iOS HLS adblock dylib (version detected at runtime; for Sideloadly dylib injection).
 //
 //  Build on macOS with the iOS SDK:
 //    xcrun --sdk iphoneos clang -dynamiclib -arch arm64 \
@@ -752,7 +752,8 @@ static void UASwizzleWKWebView(void) {
 
 __attribute__((constructor)) static void UAInitialize(void) {
     @autoreleasepool {
-        UATrace(@"initializing for UZN 1.9.0");
+        NSString *appVersion = [[[NSBundle mainBundle] infoDictionary] objectForKey:@"CFBundleShortVersionString"] ?: @"unknown";
+        UATrace([NSString stringWithFormat:@"initializing for UZN %@", appVersion]);
         signal(SIGPIPE, SIG_IGN);
 
         orig_mpv_get_property_string = (UAGetPropertyStringFn)UAFindMPVSymbol("mpv_get_property_string");
